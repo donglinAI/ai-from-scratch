@@ -3,37 +3,28 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 def dapo_loss(logits_new, logits_old, resp_ids, rewards, group_size, eps_low=0.2, eps_high=0.28, eps_std=1e-8):
-    # 取出维度：B=样本总数，L=单条序列长度，V=词表大小
-    B, L, V = logits_new.shape
-    # 校验：样本数量必须是每组采样数量的整数倍，保证组对齐
+    B, L, V = logits_new.shape  # 取出维度：B=样本总数，L=单条序列长度，V=词表大小
     assert B % group_size == 0, "batch 必须按组对齐"
-
-    # 当前策略 logits 转逐 token 对数概率
-    logp_new = F.log_softmax(logits_new, dim=-1)
-    # 冻结旧策略 logits 转逐 token 对数概率
-    logp_old = F.log_softmax(logits_old, dim=-1)
+     
+    logp_new = F.log_softmax(logits_new, dim=-1) # 当前策略 logits 转逐 token 对数概率
+    logp_old = F.log_softmax(logits_old, dim=-1) # 冻结旧策略 logits 转逐 token 对数概率
 
     # gather：取出模型实际输出 token 对应的对数概率
     logp_new_tok = torch.gather(logp_new, -1, resp_ids.unsqueeze(-1)).squeeze(-1)
     logp_old_tok = torch.gather(logp_old, -1, resp_ids.unsqueeze(-1)).squeeze(-1)
 
-    # 逐 token 重要性权重 rho_tok = exp(logp_new - logp_old)
-    rho_tok = torch.exp(logp_new_tok - logp_old_tok)
+    rho_tok = torch.exp(logp_new_tok - logp_old_tok) # 逐 token 重要性权重 rho_tok = exp(logp_new - logp_old)
 
-    # 将奖励 reshape：[组数, 每组样本数量]，方便组内统计
-    reward_groups = rewards.view(-1, group_size)
+    reward_groups = rewards.view(-1, group_size) # 将奖励 reshape：[组数, 每组样本数量]，方便组内统计
     mu_g = reward_groups.mean(dim=1, keepdim=True)
     sigma_g = reward_groups.std(dim=1, keepdim=True)
-    # 优势标准化：DAPO 可选配置，不是它的改进点
     advantage_groups = (reward_groups - mu_g) / (sigma_g + eps_std)
-    # 扩维：同一条回答的全部 token 共享同一个优势值 A_i
-    advantage = advantage_groups.view(-1, 1)
+    advantage = advantage_groups.view(-1, 1) # 扩维：同一条回答的全部 token 共享同一个优势值 A_i
 
     # ==========【重点行 ✅ 对比GRPO改进1】非对称解耦裁剪，上下界独立 ==========
     rho_clipped = torch.clamp(rho_tok, 1 - eps_low, 1 + eps_high)
     clip_obj = torch.min(rho_tok * advantage, rho_clipped * advantage)
-    # 统计 batch 里面全部 token 总量
-    total_token = B * L
+    total_token = B * L # 统计 batch 里面全部 token 总量
     # ==========【重点行 ✅ 对比GRPO改进2】全局 token 归一，取消单条长度加权 ==========
     loss = - clip_obj.sum() / total_token
     # ⚠️ 其余两项改进不在 loss 内部：
